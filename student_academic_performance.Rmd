@@ -1,0 +1,388 @@
+---
+title: "student academic performance analysis capstone 1"
+author: "Adesanya Temitope Gbenga"
+date: "2026-12-04"
+output:
+  word_document: default
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+# 0. Install packages once
+```{r}
+packages <- c("readxl","dplyr","ggplot2","tidyr","caret",
+              "randomForest","janitor","corrplot","pROC",
+              "rpart","rpart.plot","writexl","scales")
+missing_packages <- packages[!packages %in% installed.packages()[,"Package"]]
+if(length(missing_packages)>0) install.packages(missing_packages)
+```
+# 1. Load libraries
+```{r}
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(caret)
+library(randomForest)
+library(janitor)
+library(corrplot)
+library(pROC)
+library(rpart)
+library(rpart.plot)
+library(writexl)
+library(scales)
+```
+# 2. Set working directory to the folder containing the Excel workbook.
+# RStudio: Session > Set Working Directory > Choose Directory
+```{r}
+getwd()
+```
+# 3. Import Excel data and standardise column names
+```{r}
+students <- read_excel("Student_Academic_Performance_Dataset.xlsx",
+                       sheet = "Student_Data") |>
+  clean_names()
+```
+# 4. Understand the dataset
+```{r}
+dim(students)
+names(students)
+str(students)
+head(students)
+summary(students)
+```
+# 5. Data quality checks
+```{r}
+colSums(is.na(students))
+sum(duplicated(students$student_id))
+students <- students |> distinct(student_id, .keep_all = TRUE)
+```
+# Check valid score ranges
+```{r}
+summary(students$final_exam_score)
+sum(students$final_exam_score < 0 | students$final_exam_score > 100,
+    na.rm = TRUE)
+```
+# 6. Preprocessing and missing-value treatment
+# Numeric missing values: replace with median.
+# Categorical missing values: replace with most frequent category.
+```{r}
+mode_value <- function(x) {
+  x <- x[!is.na(x)]
+  if(length(x)==0) return(NA)
+  names(sort(table(x), decreasing=TRUE))[1]
+}
+
+numeric_vars <- c("attendance_percent","study_hours_per_week",
+                  "assignment_average","average_sleep_hours")
+for(v in numeric_vars) {
+  students[[v]][is.na(students[[v]])] <-
+    median(students[[v]], na.rm=TRUE)
+}
+
+categorical_vars <- c("internet_access")
+for(v in categorical_vars) {
+  students[[v]][is.na(students[[v]])] <-
+    mode_value(students[[v]])
+}
+```
+
+# Convert categorical variables to factors
+```{r}
+students <- students |>
+  mutate(
+    department = factor(department),
+    level = factor(level),
+    gender = factor(gender),
+    internet_access = factor(internet_access),
+    device_access = factor(device_access),
+    employment_status = factor(employment_status),
+    pass_status = factor(pass_status, levels=c("Fail","Pass"))
+  )
+```
+# Verify remaining missing values
+```{r}
+colSums(is.na(students))
+
+# 7. Exploratory Data Analysis (EDA)
+
+# 7.1 Distribution of final examination scores
+ggplot(students, aes(x=final_exam_score)) +
+  geom_histogram(bins=25, fill="steelblue", colour="white") +
+  labs(title="Distribution of Final Examination Scores",
+       x="Final examination score", y="Number of students") +
+  theme_minimal()
+
+# 7.2 Score distribution by department
+ggplot(students, aes(x=department, y=final_exam_score)) +
+  geom_boxplot(fill="skyblue") +
+  labs(title="Final Scores Across Departments",
+       x="Department", y="Final examination score") +
+  theme_minimal() +
+  theme(axis.text.x=element_text(angle=35, hjust=1))
+```
+# 7.3 Attendance against final score
+```{r}
+ggplot(students, aes(x=attendance_percent, y=final_exam_score)) +
+  geom_point(alpha=.6) +
+  geom_smooth(method="lm", se=TRUE, colour="red") +
+  labs(title="Attendance and Final Examination Performance",
+       x="Attendance (%)", y="Final examination score") +
+  theme_minimal()
+```
+# 7.4 Study hours against final score
+```{r}
+ggplot(students, aes(x=study_hours_per_week, y=final_exam_score)) +
+  geom_point(alpha=.6, colour="darkgreen") +
+  geom_smooth(method="lm", se=TRUE, colour="red") +
+  labs(title="Weekly Study Hours and Final Score",
+       x="Study hours per week", y="Final examination score") +
+  theme_minimal()
+```
+
+# 7.5 Pass/fail counts
+```{r}
+pass_summary <- students |>
+  count(pass_status) |>
+  mutate(percentage = n/sum(n)*100)
+print(pass_summary)
+
+ggplot(pass_summary, aes(x=pass_status, y=n, fill=pass_status)) +
+  geom_col() +
+  labs(title="Number of Students Passing and Failing",
+       x="Result", y="Number of students") +
+  theme_minimal() +
+  guides(fill="none")
+```
+# 7.6 Mean score by level and department
+```{r}
+group_summary <- students |>
+  group_by(department, level) |>
+  summarise(
+    students=n(),
+    mean_score=mean(final_exam_score),
+    median_score=median(final_exam_score),
+    pass_rate=mean(pass_status=="Pass")*100,
+    .groups="drop"
+  )
+print(group_summary)
+```
+# 7.7 Correlation matrix for numeric predictors and outcome
+```{r}
+numeric_data <- students |>
+  select(final_exam_score, age, attendance_percent,
+         study_hours_per_week, previous_semester_score,
+         assignment_average, quiz_average,
+         class_participation_percent, average_sleep_hours)
+cor_matrix <- cor(numeric_data, use="pairwise.complete.obs")
+corrplot(cor_matrix, method="color", type="upper",
+         addCoef.col="black", tl.col="black",
+         title="Correlation Matrix", mar=c(0,0,2,0))
+```
+# 8. Define predictors and prevent target leakage
+# Do not include student_id as a predictor.
+# Do not include pass_status when predicting final_exam_score.
+# Do not include final_exam_score when predicting pass_status.
+```{r}
+predictor_data <- students |>
+  select(department, level, gender, age, attendance_percent,
+         study_hours_per_week, previous_semester_score,
+         assignment_average, quiz_average,
+         class_participation_percent, average_sleep_hours,
+         internet_access, device_access, employment_status) |>
+  as.data.frame()
+```
+# 9. Train/test split (80/20), stratified by pass/fail status
+```{r}
+set.seed(123)
+idx <- createDataPartition(students$pass_status, p=.80, list=FALSE)
+x_train <- predictor_data[idx, , drop=FALSE]
+x_test  <- predictor_data[-idx, , drop=FALSE]
+y_train_score <- students$final_exam_score[idx]
+y_test_score  <- students$final_exam_score[-idx]
+y_train_class <- students$pass_status[idx]
+y_test_class  <- students$pass_status[-idx]
+```
+# 10. REGRESSION TASK: predict the numerical final score
+```{r}
+train_reg <- data.frame(final_exam_score=y_train_score, x_train)
+test_reg <- data.frame(final_exam_score=y_test_score, x_test)
+```
+# 10.1 Multiple Linear Regression baseline
+```{r}
+linear_model <- lm(final_exam_score ~ ., data=train_reg)
+summary(linear_model)
+linear_pred <- predict(linear_model, newdata=test_reg)
+```
+# 10.2 Random Forest Regression
+```{r}
+set.seed(123)
+rf_reg_model <- randomForest(
+  final_exam_score ~ ., data=train_reg,
+  ntree=500, importance=TRUE
+)
+rf_reg_pred <- predict(rf_reg_model, newdata=test_reg)
+```
+# 10.3 Regression metrics
+```{r}
+regression_metrics <- function(actual, predicted, model_name) {
+  data.frame(
+    Model=model_name,
+    MAE=mean(abs(actual-predicted)),
+    RMSE=sqrt(mean((actual-predicted)^2)),
+    MAPE_percent=mean(abs((actual-predicted)/pmax(abs(actual),1e-8)))*100,
+    R_squared=1-sum((actual-predicted)^2)/
+      sum((actual-mean(actual))^2)
+  )
+}
+regression_results <- bind_rows(
+  regression_metrics(y_test_score, linear_pred, "Multiple Linear Regression"),
+  regression_metrics(y_test_score, rf_reg_pred, "Random Forest Regression")
+)
+print(regression_results)
+```
+# Actual vs predicted scores
+```{r}
+reg_plot <- data.frame(Actual=y_test_score, Predicted=rf_reg_pred)
+ggplot(reg_plot, aes(x=Actual, y=Predicted)) +
+  geom_point(alpha=.7) +
+  geom_abline(intercept=0, slope=1, linetype="dashed", colour="red") +
+  coord_equal(xlim=c(0,100), ylim=c(0,100)) +
+  labs(title="Actual vs Predicted Final Scores (Random Forest)",
+       x="Actual score", y="Predicted score") +
+  theme_minimal()
+```
+# 11. CLASSIFICATION TASK: predict Pass or Fail
+```{r}
+train_class <- data.frame(pass_status=y_train_class, x_train)
+test_class <- data.frame(pass_status=y_test_class, x_test)
+```
+# 11.1 Logistic Regression
+```{r}
+logistic_model <- glm(
+  pass_status ~ ., data=train_class,
+  family=binomial(link="logit")
+)
+summary(logistic_model)
+logistic_prob <- predict(logistic_model, newdata=test_class,
+                         type="response")
+logistic_class <- factor(ifelse(logistic_prob>=0.5,"Pass","Fail"),
+                         levels=c("Fail","Pass"))
+```
+# 11.2 Random Forest Classification
+```{r}
+set.seed(123)
+rf_class_model <- randomForest(
+  pass_status ~ ., data=train_class,
+  ntree=500, importance=TRUE
+)
+rf_class <- predict(rf_class_model, newdata=test_class, type="class")
+rf_prob <- predict(rf_class_model, newdata=test_class,
+                   type="prob")[,"Pass"]
+
+# 11.3 Confusion matrix and classification metrics
+logistic_cm <- confusionMatrix(logistic_class, y_test_class,
+                               positive="Pass")
+rf_cm <- confusionMatrix(rf_class, y_test_class,
+                         positive="Pass")
+print(logistic_cm)
+print(rf_cm)
+```
+# Extract common measures into a comparison table
+```{r}
+classification_results <- data.frame(
+  Model=c("Logistic Regression","Random Forest Classification"),
+  Accuracy=c(logistic_cm$overall["Accuracy"],
+             rf_cm$overall["Accuracy"]),
+  Sensitivity=c(logistic_cm$byClass["Sensitivity"],
+                rf_cm$byClass["Sensitivity"]),
+  Specificity=c(logistic_cm$byClass["Specificity"],
+                rf_cm$byClass["Specificity"]),
+  F1=c(logistic_cm$byClass["F1"],
+       rf_cm$byClass["F1"])
+)
+print(classification_results)
+```
+# 11.4 ROC curve and AUC
+```{r}
+roc_logistic <- roc(y_test_class, logistic_prob,
+                    levels=c("Fail","Pass"), direction="<")
+roc_rf <- roc(y_test_class, rf_prob,
+              levels=c("Fail","Pass"), direction="<")
+print(auc(roc_logistic))
+print(auc(roc_rf))
+plot(roc_logistic, col="blue",
+     main="ROC Curves: Pass/Fail Classification")
+plot(roc_rf, col="red", add=TRUE)
+legend("bottomright",
+       legend=c("Logistic Regression","Random Forest"),
+       col=c("blue","red"), lwd=2)
+```
+# 12. Feature importance for Random Forest models
+```{r}
+importance(rf_reg_model)
+varImpPlot(rf_reg_model,
+           main="Predictors of Final Examination Score")
+
+importance(rf_class_model)
+varImpPlot(rf_class_model,
+           main="Predictors of Pass/Fail Status")
+```
+# 13. Predict a new student's likely score and pass/fail probability
+```{r}
+new_student <- data.frame(
+  department=factor("Computer Science",
+                    levels=levels(x_train$department)),
+  level=factor("200", levels=levels(x_train$level)),
+  gender=factor("Female", levels=levels(x_train$gender)),
+  age=20,
+  attendance_percent=85,
+  study_hours_per_week=12,
+  previous_semester_score=65,
+  assignment_average=70,
+  quiz_average=68,
+  class_participation_percent=75,
+  average_sleep_hours=7,
+  internet_access=factor("Reliable",
+                         levels=levels(x_train$internet_access)),
+  device_access=factor("Personal laptop",
+                       levels=levels(x_train$device_access)),
+  employment_status=factor("Not employed",
+                           levels=levels(x_train$employment_status))
+)
+
+predicted_score <- predict(rf_reg_model, newdata=new_student)
+predicted_pass_probability <- predict(
+  rf_class_model, newdata=new_student, type="prob"
+)[,"Pass"]
+predicted_class <- predict(rf_class_model, newdata=new_student,
+                           type="class")
+
+print(predicted_score)
+print(predicted_pass_probability)
+print(predicted_class)
+```
+# 14. Export tables to Excel
+```{r}
+write_xlsx(
+  list(
+    EDA_By_Department_Level=group_summary,
+    Pass_Fail_Summary=pass_summary,
+    Regression_Comparison=regression_results,
+    Classification_Comparison=classification_results
+  ),
+  "Student_Performance_Analysis_Results.xlsx"
+)
+```
+# 15. Save trained models
+saveRDS(linear_model, "student_linear_regression.rds")
+saveRDS(rf_reg_model, "student_random_forest_regression.rds")
+saveRDS(logistic_model, "student_logistic_regression.rds")
+saveRDS(rf_class_model, "student_random_forest_classifier.rds")
+
+cat("Student performance analysis completed.\n")
